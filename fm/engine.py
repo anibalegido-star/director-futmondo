@@ -639,7 +639,8 @@ def build_briefing(con, snap, finanzas=None):
         "generado": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
         "liga": league,
         "alineacion": alineacion, "revision": revision,
-        "modelo": {"activo": bool(lm), "ultima_jornada": lm.last_round if lm else None},
+        "modelo": {"activo": bool(lm), "ultima_jornada": lm.last_round if lm else None,
+                   "equipos_por_jornada": ({k: v for k, v in sorted(lm.played_by.items())[-6:]} if lm else None)},
         "captura": snap["captured_at"],
         "mi_equipo": my_name,
         "finanzas": {"fondos_M": M(fondos) if fondos else None,
@@ -662,24 +663,117 @@ def build_briefing(con, snap, finanzas=None):
     }
 
 
-def _lineup_and_report(con, lm, mine, my_id, captured_at):
-    """Alineación de la próxima jornada + registro de proyecciones + parte de la anterior."""
+def _puntos_seleccion(p):
+    """Para ELEGIR el once: los puntos esperados, con un pequeño castigo a quien probablemente no sale de titular.
+
+    Futmondo no hace cambios automáticos: si un titular no juega, ese hueco da 0. Ante dos opciones
+    parecidas preferimos la segura. El castigo es como mucho 1,5 puntos, así que nunca deja fuera a
+    un jugador claramente mejor.
+    """
+    v = p.get("proj_next") or 0
+    pt = p.get("p_titular")
+    if p.get("noticia_tipo") in ("baja", "sancion"):
+        return v - 3.0
+    if pt is not None and pt < 0.7:
+        v -= 2.1 * (0.7 - pt)
+    return v
+
+
+def elegir_once(mine, jornada):
     from .metrics import best_lineup
-    if not lm or not mine:
-        return None, None
-    nxt = lm.last_round + 1
-    pts, form, picks = best_lineup(mine, "proj_next")
+    pool = [dict(p, _sel=_puntos_seleccion(p)) for p in mine if not p.get("fuera_liga")]
+    _, form, picks = best_lineup(pool, "_sel")
     once_ids = [p["id"] for p, _ in picks]
     once = []
     for p, used in picks:
         once.append({"id": p["id"], "name": p["name"], "role": p["_orig"], "juega_de": used,
                      "proj_next": p.get("proj_next"), "p_titular": p.get("p_titular"),
                      "explica": p.get("explica"), "status": p.get("status"),
-                     "partido": (p.get("partidos") or [None])[0]})
-    banquillo = [{"id": p["id"], "name": p["name"], "role": p["role"], "proj_next": p.get("proj_next"),
-                  "explica": p.get("explica")}
+                     "noticia": p.get("noticia"), "partido": (p.get("partidos") or [None])[0]})
+    pts = round(sum(o["proj_next"] or 0 for o in once), 2)
+    banquillo = [{"id": p["id"], "name": p["name"], "role": p["role"], "role2": p.get("role2"),
+                  "proj_next": p.get("proj_next"), "p_titular": p.get("p_titular"), "status": p.get("status"),
+                  "explica": p.get("explica"), "noticia": p.get("noticia")}
                  for p in sorted(mine, key=lambda x: -(x.get("proj_next") or 0)) if p["id"] not in once_ids]
-    dudas = [o for o in once if o["status"] == "doubt" or (o["p_titular"] is not None and o["p_titular"] < 0.6)]
+    from .model import UNAVAILABLE
+    def disponible(b):
+        return not (b.get("noticia") and b["noticia"]["tipo"] in ("baja", "sancion")) \
+            and b.get("status") not in UNAVAILABLE and (b.get("p_titular") is None or b["p_titular"] >= 0.3)
+    dudas = [o for o in once if o["status"] == "doubt" or o["noticia"]
+             or (o["p_titular"] is not None and o["p_titular"] < 0.6)]
+    # para cada duda, quién entraría si al final no juega
+    for d in dudas:
+        alt = [b for b in banquillo if disponible(b) and d["juega_de"] in (b["role"], b.get("role2"))]
+        d["si_no_juega"] = alt[0]["name"] if alt else None
+    fuera = [{"id": b["id"], "name": b["name"], "noticia": b["noticia"]} for b in banquillo
+             if b.get("noticia") and b["noticia"]["tipo"] in ("baja", "sancion")]
+    return {"jornada": jornada, "formacion": form, "pts": pts, "once": once,
+            "banquillo": banquillo, "dudas": dudas, "quitados_por_noticia": fuera}
+
+
+EFECTO_NOTICIA = {"baja": 0.15, "sancion": 0.1, "duda": 0.6, "rotacion": 0.8}
+
+
+def aplicar_noticias(briefing, db_path=None):
+    """Las noticias de baja, sanción, duda o rotación bajan la proyección de la próxima jornada
+    y se vuelve a elegir el once. Es un ajuste prudente: los titulares pueden equivocarse,
+    por eso la noticia se enseña junto al jugador."""
+    N = briefing.get("noticias") or {}
+    peor = {}
+    for a in N.get("avisos", []):
+        t = a.get("tipo")
+        if t not in EFECTO_NOTICIA:
+            continue
+        pid = a.get("jugador_id")
+        if pid not in peor or EFECTO_NOTICIA[t] < EFECTO_NOTICIA[peor[pid]["tipo"]]:
+            peor[pid] = a
+    if not peor:
+        return 0
+    cambios = 0
+    for lista in ("mi_once", "mercado", "clausulazos"):
+        for p in briefing.get(lista, []):
+            a = peor.get(p.get("id"))
+            if not a or p.get("noticia"):
+                continue
+            f = EFECTO_NOTICIA[a["tipo"]]
+            if p.get("proj_next") is not None:
+                p["proj_next_sin_noticia"] = p["proj_next"]
+                p["proj_next"] = round(p["proj_next"] * f, 2)
+            p["noticia"] = {"tipo": a["tipo"], "etiqueta": a.get("etiqueta"), "titulo": a.get("titulo"),
+                            "enlace": a.get("enlace"), "fuente": a.get("fuente"), "factor": f}
+            p["noticia_tipo"] = a["tipo"]
+            if p.get("explica"):
+                p["explica"] = f"{p['explica']} · noticia: {a.get('etiqueta', a['tipo']).lower()}"
+            cambios += 1
+    AL = briefing.get("alineacion")
+    if AL and cambios:
+        nuevo = elegir_once(briefing["mi_once"], AL["jornada"])
+        nuevo["ajustada_por_noticias"] = True
+        briefing["alineacion"] = nuevo
+        if db_path:
+            import sqlite3
+            con = sqlite3.connect(db_path)
+            row = con.execute("SELECT team_id, captured_at FROM lineups WHERE round=?", (AL["jornada"],)).fetchone()
+            if row:
+                con.execute("UPDATE lineups SET player_ids=?, proj_total=? WHERE round=?",
+                            (json.dumps([o["id"] for o in nuevo["once"]]), nuevo["pts"], AL["jornada"]))
+                for p in briefing["mi_once"]:
+                    if p.get("noticia") and p.get("proj_next") is not None:
+                        con.execute("UPDATE projections SET proj=? WHERE round=? AND player_id=?",
+                                    (p["proj_next"], AL["jornada"], p["id"]))
+                con.commit()
+            con.close()
+    return cambios
+
+
+def _lineup_and_report(con, lm, mine, my_id, captured_at):
+    """Alineación de la próxima jornada + registro de proyecciones + parte de la anterior."""
+    from .metrics import best_lineup
+    if not lm or not mine:
+        return None, None
+    nxt = lm.last_round + 1
+    alineacion = elegir_once(mine, nxt)
+    pts, once_ids = alineacion["pts"], [o["id"] for o in alineacion["once"]]
     # registro (se sobrescribe hasta que empieza la jornada)
     for p in mine:
         if p.get("proj_next") is not None:
@@ -688,8 +782,6 @@ def _lineup_and_report(con, lm, mine, my_id, captured_at):
     con.execute("INSERT OR REPLACE INTO lineups VALUES (?,?,?,?,?)",
                 (nxt, my_id, json.dumps(once_ids), pts, captured_at))
     con.commit()
-    alineacion = {"jornada": nxt, "formacion": form, "pts": pts, "once": once,
-                  "banquillo": banquillo, "dudas": dudas}
     # revisión de las jornadas ya jugadas: mi once, el tuyo y el ideal
     from .review import review_all
     revision = review_all(con, my_id, lm.last_round)

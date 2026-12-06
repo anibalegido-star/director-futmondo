@@ -96,11 +96,18 @@ def main():
     if warning:
         briefing["errores_captura"] = [warning] + briefing["errores_captura"]
     briefing["origen"] = origin
+    mo = briefing.get("modelo") or {}
+    print(f"   Modelo: última jornada jugada {mo.get('ultima_jornada')} · equipos con datos por jornada {mo.get('equipos_por_jornada')}")
     if not a.offline:
         try:
             from fm.news import radar
             print("Buscando noticias de tus jugadores y objetivos...")
             briefing["noticias"] = radar(briefing)
+            from fm.engine import aplicar_noticias
+            from fm.config import DB_PATH
+            n = aplicar_noticias(briefing, str(DB_PATH))
+            if n:
+                print(f"   {n} jugadores ajustados por noticias; alineación recalculada")
         except Exception as e:
             print(f"   ⚠ Radar de noticias desactivado hoy ({e})")
     parte = memo(briefing)

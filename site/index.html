@@ -128,7 +128,7 @@ tr.me td{color:var(--teal);font-weight:700}
 <script>
 "use strict";
 const REPO = document.querySelector('meta[name="director-repo"]').content;
-const LS = { key: "director.key", saldo: "director.saldo", tab: "director.tab" };
+const LS = { key: "director.key", saldo: "director.saldo", saldoAt: "director.saldoAt", tab: "director.tab" };
 const store = {
   get(k){ try { return localStorage.getItem(k); } catch(e){ return null; } },
   set(k,v){ try { v==null ? localStorage.removeItem(k) : localStorage.setItem(k,v); } catch(e){} }
@@ -192,6 +192,7 @@ function askKey(msg){
 
 /* ---------------- saldo y decisiones ---------------- */
 const limite = () => { const v = saldo(); if (v == null) return null; return v + (B.mis_jugadores_en_venta||[]).reduce((a,p)=>a+(p.precio_salida_M||0),0); };
+const saldoDias = () => { const t = store.get(LS.saldoAt); if (!t) return store.get(LS.saldo) != null ? 99 : null; return Math.floor((Date.now() - new Date(t)) / 86400000); };
 const saldo = () => { const v = parseFloat(store.get(LS.saldo)); return isNaN(v) ? null : v; };
 function decisions(){
   const s = saldo();
@@ -205,13 +206,26 @@ function decisions(){
     const ops = (p.operaciones || []).filter(o => o.rentable && o.necesitas_M <= s).sort((a,b) => b.mejora_neta - a.mejora_neta);
     return ops[0] && allOk(p) ? ops[0] : null;
   };
-  B.mercado.filter(p => p.veredicto === "PUJAR").map(p => [p, viable(p, p.puja.objetivo_M)]).filter(x => x[1]).slice(0,3).forEach(([p,o]) => out.push({
+  const lim = limite();
+  const pujar = B.mercado.filter(p => p.veredicto === "PUJAR" && allOk(p));
+  const okP = pujar.map(p => [p, viable(p, p.puja.objetivo_M)]).filter(x => x[1]).slice(0,3);
+  okP.forEach(([p,o]) => out.push({
     tipo:"PUJAR", prio: 60 + o.mejora_neta*10, id:p.id, title:`${p.name} · ${ROLE[p.role]} ${short(p.club)}`,
     sub:`Puja objetivo ${M(p.puja.objetivo_M)}${o.vende.length?` · vendiendo a ${o.vende.join(", ")}`:""}`,
     kpi: sg(o.mejora_neta), kpiSub:"pts/jornada", when: p.expira }));
-  B.clausulazos.filter(c => c.mejora_xi >= 1).map(c => [c, viable(c, c.clausula_max_M)]).filter(x => x[1]).slice(0,3).forEach(([c,o]) => out.push({
+  // lo que no llegas a pagar hoy también se enseña, para que sepas qué hay y cuánto te falta
+  pujar.filter(p => !okP.some(x => x[0] === p)).slice(0, Math.max(0, 3 - okP.length)).forEach(p => out.push({
+    tipo:"PUJAR", prio: 20 + p.mejora_xi*5, id:p.id, title:`${p.name} · ${ROLE[p.role]} ${short(p.club)}`, caro:true,
+    sub:`Puja objetivo ${M(p.puja.objetivo_M)} · ${lim!=null?`te faltan ${M(Math.max(0.01, p.puja.objetivo_M - lim))} aunque vendas lo que tienes en venta`:"no llegas con tu saldo"}`,
+    kpi: sg(p.mejora_xi), kpiSub:"pts/jornada", when: p.expira }));
+  const cls = B.clausulazos.filter(c => c.mejora_xi >= 1 && allOk(c));
+  const okC = cls.map(c => [c, viable(c, c.clausula_max_M)]).filter(x => x[1]).slice(0,3);
+  okC.forEach(([c,o]) => out.push({
     tipo:"CLAUSULAZO", prio: 50 + c.score/2, id:c.id, title:`${c.name} · de ${short(c.equipo_rival)}`,
     sub:`Cláusula ${M(c.clausula_max_M)}${o.vende.length?` · vendiendo a ${o.vende.join(", ")}`:""}${c.rival_directo?" · rival directo":""}`, kpi: sg(o.mejora_neta), kpiSub:"pts/jornada" }));
+  cls.filter(c => !okC.some(x => x[0] === c)).slice(0, Math.max(0, 2 - okC.length)).forEach(c => out.push({
+    tipo:"CLAUSULAZO", prio: 15 + c.score/4, id:c.id, title:`${c.name} · de ${short(c.equipo_rival)}`, caro:true,
+    sub:`Cláusula ${M(c.clausula_max_M)} · ${lim!=null?`te faltan ${M(Math.max(0.01, c.clausula_max_M - lim))}`:"no llegas con tu saldo"}`, kpi: sg(c.mejora_xi), kpiSub:"pts/jornada" }));
   B.decisiones.filter(d => !["PUJAR","CLAUSULAZO","DATOS"].includes(d.tipo)).forEach(d => out.push(fromServer(d)));
   return out.sort((a,b) => b.prio - a.prio);
 }
@@ -307,9 +321,9 @@ const ini = n => String(n||"").split(/\s+/).filter(Boolean).slice(0,2).map(x=>x[
 function decRow(d){
   const p = findPlayer(d.id).base || {};
   const urgent = d.when && (new Date(d.when) - new Date(B.captura)) < 36*3600*1000;
-  return `<button class="dec-row" data-player="${esc(d.id||"")}">
+  return `<button class="dec-row" data-player="${esc(d.id||"")}" style="${d.caro?"opacity:.6":""}">
   <span class="av"><b>${esc(ini(p.name || d.title))}</b><i>${p.role?ROLE[p.role]:""}</i></span>
-  <span class="stack" style="gap:3px;min-width:0"><span class="row" style="gap:6px;flex-wrap:wrap"><span style="font-size:15px;font-weight:600">${esc(p.name || d.title)}</span>${urgent?`<span class="pill-amber">cierra ${esc(dt(d.when))}</span>`:d.when?`<span class="small">cierra ${esc(dt(d.when))}</span>`:""}</span><span class="small" style="font-size:12px;line-height:1.4">${esc(d.sub||"")}</span></span>
+  <span class="stack" style="gap:3px;min-width:0"><span class="row" style="gap:6px;flex-wrap:wrap"><span style="font-size:15px;font-weight:600">${esc(p.name || d.title)}</span>${d.caro?`<span class="small" style="font-weight:700;color:var(--bad)">no llegas</span>`:urgent?`<span class="pill-amber">cierra ${esc(dt(d.when))}</span>`:d.when?`<span class="small">cierra ${esc(dt(d.when))}</span>`:""}</span><span class="small" style="font-size:12px;line-height:1.4">${esc(d.sub||"")}</span></span>
   ${d.kpi?`<span class="stack" style="gap:1px;align-items:flex-end"><b class="num c-${d.tipo}" style="font-size:20px">${esc(d.kpi)}</b><span class="small" style="font-size:11px">${esc(d.kpiSub)}</span></span>`:"<span></span>"}
   </button>`;
 }
@@ -341,7 +355,7 @@ function viewHoy(){
   const onceTile = kpiTile(AL ? `Tu once · J${AL.jornada}` : "Once proyectado", nf(xiPts), `${rankXI}º mejor de la liga`, {extra: barMini(xiPts/bestXI*100, "var(--teal)") + `<span class="small" style="font-size:11px;margin-top:2px">${nf(xiPts/bestXI*100,0)}% del mejor once de la liga</span>`});
   let cajaSub = "Pulsa para introducirlo", cajaExtra = "";
   if (s != null && C) {
-    cajaSub = `+${M(C.ingreso_jornada_M)} por jornada`;
+    cajaSub = `+${M(C.ingreso_jornada_M)} por jornada${saldoDias()>=3?` · <span style="color:var(--amber)">hace ${saldoDias()>=99?"+15":saldoDias()} días</span>`:""}`;
     cajaExtra = s < 0 ? barMini(Math.min(100, C.ingreso_jornada_M/(-s)*100), "var(--amber)") + `<span class="small" style="font-size:11px;margin-top:2px">Tras la próxima jornada: ${M(s + C.ingreso_jornada_M)}</span>` : `<span class="small" style="font-size:11px;margin-top:6px">En 4 jornadas: ${M(s + 4*C.ingreso_jornada_M)}</span>`;
   }
   const cajaTile = kpiTile("Saldo", s==null?"— M":(s<0?"−"+M(-s):M(s)), cajaSub, {btn:"saldoBtn", vcol: s==null?"var(--ink3)":s<0?"var(--bad)":"", scol: s!=null&&s<0?"var(--amber)":"var(--good)", extra: cajaExtra});
@@ -349,8 +363,14 @@ function viewHoy(){
   const prioTile = L ? kpiTile("Prioridad", ROLE_ES[L.linea], `${sg(L.diferencia)} pts vs la liga`, {scol: L.diferencia<0?"var(--bad)":"var(--good)", extra: `<span class="small" style="font-size:11px;margin-top:6px;line-height:1.4">${T.perfil?esc(T.perfil.modo==="arriesgar"?"Modo arriesgar: busca techo alto.":T.perfil.modo==="conservar"?"Modo conservar: busca regularidad.":"Modo equilibrado."):""}</span>`}) : "";
   // alertas
   const alerts = [];
+  const horas = (Date.now() - new Date(B.captura)) / 3600000;
+  const viejo = horas > 30 || (B.origen && !/^API/.test(B.origen)) || (B.errores_captura||[]).length;
+  if (viejo) alerts.push(`<b>Datos de hace ${horas>=48?Math.floor(horas/24)+" días":Math.round(horas)+" horas"}.</b> ${(B.errores_captura||[]).length?"Futmondo no respondió en la última actualización (puede que tu token haya caducado). ":""}Las alineaciones y fichajes de abajo pueden estar desfasados.`);
+  const sd = saldoDias();
+  if (s != null && sd != null && sd >= 3) alerts.push(`<b>Tu saldo es de hace ${sd>=99?"más de dos semanas":sd+" días"}.</b> Actualízalo (pulsa en Saldo): con un saldo viejo te enseño fichajes que no puedes pagar o te escondo los que sí.`);
   if (s != null && s < 0) alerts.push(`<b>Estás en deuda (−${M(-s)}).</b> Vende antes de fichar y comprueba en Futmondo si empezar la jornada en negativo te penaliza.`);
-  if (AL) AL.once.filter(x => x.p_titular != null && x.p_titular < 0.5).forEach(x => alerts.push(`<b>${esc(x.name)}</b> está en tu once con solo un ${Math.round(x.p_titular*100)}% de ser titular.`));
+  if (AL) (AL.quitados_por_noticia||[]).forEach(x => alerts.push(`<b>${esc(x.name)}</b>: ${esc((x.noticia.etiqueta||"noticia").toLowerCase())} según la prensa${x.noticia.enlace?` (<a href="${esc(x.noticia.enlace)}" target="_blank" rel="noopener">ver noticia</a>)`:""}. Lo he sacado del once; si no es cierto, vuelve a ponerlo.`));
+  if (AL) (AL.dudas||[]).forEach(x => alerts.push(`<b>${esc(x.name)}</b> ${x.noticia?`tiene una noticia de ${esc((x.noticia.etiqueta||x.noticia.tipo).toLowerCase())}`:x.status==="doubt"?"está en duda en Futmondo":`tiene solo un ${Math.round((x.p_titular||0)*100)}% de ser titular`}${x.si_no_juega?`. Si se confirma que no juega, pon a <b>${esc(x.si_no_juega)}</b>`:`. No tienes ningún ${esc((ROLE_ES[x.juega_de]||"jugador").toLowerCase())} en el banquillo que vaya a jugar: es un hueco a cubrir en el mercado`}.`));
   (B.mi_once||[]).filter(p => p.fuera_liga).forEach(p => alerts.push(`<b>${esc(p.name)}</b> no puntúa en tu liga.`));
   const N = B.noticias; if (N && N.avisos && N.avisos.length) alerts.push(`${N.avisos.length} ${N.avisos.length===1?"noticia":"noticias"} sobre tus jugadores u objetivos: míralas abajo.`);
   const alertBox = alerts.length ? `<div class="alert-box">${alerts.map(a=>`<div class="row" style="gap:10px;align-items:flex-start"><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#FBBF24" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex:none;margin-top:1px"><path d="M12 3l10 18H2z"/><path d="M12 10v5M12 18h.01"/></svg><span style="font-size:13px;line-height:1.45">${a}</span></div>`).join("")}</div>` : "";
@@ -525,11 +545,11 @@ function viewEquipo(){
   const vs = p => p.partido && p.partido.rival ? `<span style="font-size:10px;color:var(--hero-ink)">${p.partido.casa?"vs":"en"} ${ABBR(p.partido.rival)}</span>` : "";
   const moved = p => p._orig && p._orig !== p.role ? `<span class="flag" style="color:var(--blue);background:var(--blue-bg)">de ${ROLE[p.role]}</span>` : "";
   const doubt = p => (p.status==="doubt" || (p.p_titular!=null && p.p_titular<0.6)) ? `<span class="flag" style="color:var(--amber);background:var(--amber-bg)">${p.status==="doubt"?"Duda":"Titular "+Math.round(p.p_titular*100)+"%"}</span>` : "";
-  const ringC = p => p.status==="doubt" || (p.p_titular!=null && p.p_titular<0.5) ? "#F87171" : (p.p_titular!=null && p.p_titular<0.9) ? "#FBBF24" : "var(--teal)";
+  const ringC = p => (p.noticia && /baja|sancion/.test(p.noticia.tipo)) ? "#F87171" : p.status==="doubt" || (p.p_titular!=null && p.p_titular<0.5) ? "#F87171" : (p.p_titular!=null && p.p_titular<0.9) ? "#FBBF24" : "var(--teal)";
   const fillC = v => v>=8 ? "rgba(94,234,212,0.24)" : v>=5 ? "rgba(6,20,22,0.72)" : "rgba(248,113,113,0.18)";
   const tit = p => (p.status==="doubt" || (p.p_titular!=null && p.p_titular<0.5)) ? `<span class="flag" style="color:#061416;background:${ringC(p)}">${p.status==="doubt"?"Duda":"titular "+Math.round(p.p_titular*100)+"%"}</span>` : "";
   const vs2 = p => p.partido && p.partido.rival ? `<span style="font-size:10px;color:#CFE3DE;font-weight:600">${p.partido.casa?"vs":"@"} ${ABBR(p.partido.rival)}</span>` : "";
-  const line = role => `<div class="pline">${xi.filter(p=>p.role===role).map(p => { const F = forma(p); return `<button class="pl" data-player="${esc(p.id)}" aria-label="${esc(p.name)}, ${nf(p.proj)} puntos esperados, forma ${F.t}"><span style="position:relative;width:48px;height:48px"><span class="chipP" style="width:48px;height:48px;border-radius:24px;box-sizing:border-box;border:3px solid ${ringC(p)};background:${fillC(p.proj)};color:var(--ink)">${nf(p.proj)}</span><span style="position:absolute;right:-6px;top:-4px;width:20px;height:20px;border-radius:10px;background:#0A2226;border:1.5px solid ${FORMA_IC[F.k][1]};display:flex;align-items:center;justify-content:center">${formaIcon(F.k)}</span></span><span class="n">${esc(short(p.name))}</span>${vs2(p)}${moved(p) || tit(p) || flag(p)}</button>`; }).join("")}</div>`;
+  const line = role => `<div class="pline">${xi.filter(p=>p.role===role).map(p => { const F = forma(p); return `<button class="pl" data-player="${esc(p.id)}" aria-label="${esc(p.name)}, ${nf(p.proj)} puntos esperados, forma ${F.t}"><span style="position:relative;width:48px;height:48px"><span class="chipP" style="width:48px;height:48px;border-radius:24px;box-sizing:border-box;border:3px solid ${ringC(p)};background:${fillC(p.proj)};color:var(--ink)">${nf(p.proj)}</span><span style="position:absolute;right:-6px;top:-4px;width:20px;height:20px;border-radius:10px;background:#0A2226;border:1.5px solid ${FORMA_IC[F.k][1]};display:flex;align-items:center;justify-content:center">${formaIcon(F.k)}</span></span><span class="n">${esc(short(p.name))}</span>${vs2(p)}${p.noticia?`<span class="flag" style="color:#061416;background:${p.noticia.tipo==="duda"||p.noticia.tipo==="rotacion"?"#FBBF24":"#F87171"}">${esc(p.noticia.etiqueta||"Noticia")}</span>`:(moved(p) || tit(p) || flag(p))}</button>`; }).join("")}</div>`;
   const cmp = ["portero","defensa","centrocampista","delantero"].map(r => { const v = B.posiciones[r]; const mx = 10;
     return `<div style="display:grid;grid-template-columns:74px minmax(0,1fr) 52px;gap:10px;align-items:center"><span style="font-size:13px;font-weight:600">${ROLE_ES[r]}</span>
     <div class="stack" style="gap:3px"><div style="height:8px;border-radius:4px;width:${Math.min(100,v.mi_media_xi/mx*100)}%;background:${v.diferencia<0?"#F87171":"var(--teal)"}"></div><div style="height:8px;border-radius:4px;width:${Math.min(100,v.media_liga_xi/mx*100)}%;background:rgba(255,255,255,0.2)"></div></div>
@@ -724,7 +744,7 @@ function openSaldo(){
   $("#saldoOk").onclick = () => {
     const raw = $("#saldoIn").value.trim();
     const v = parseFloat(raw.replace(/\./g,"").replace(",",".").replace(/^[-−]/,""));
-    if (!isNaN(v)) store.set(LS.saldo, String((neg || /^[-−]/.test(raw)) ? -Math.abs(v) : Math.abs(v)));
+    if (!isNaN(v)) { store.set(LS.saldo, String((neg || /^[-−]/.test(raw)) ? -Math.abs(v) : Math.abs(v))); store.set(LS.saldoAt, new Date().toISOString()); }
     closeSheet(); render();
   };
   if ($("#saldoDel")) $("#saldoDel").onclick = () => { store.set(LS.saldo, null); closeSheet(); render(); };

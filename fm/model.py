@@ -15,7 +15,7 @@ toma al pie de la letra.
 from collections import defaultdict
 from statistics import mean
 
-UNAVAILABLE = {"injured", "injured2", "redcard"}
+UNAVAILABLE = {"injured", "injured2", "redcard", "yellowcard"}
 # Ajustado con la prueba sobre las jornadas 7-12 (ver README): últimas 4 jornadas,
 # poco suavizado individual, factor rival sí, racha del equipo solo informativa.
 RECENCY = [0.40, 0.30, 0.20, 0.10]   # pesos de las últimas jornadas, la más reciente primero
@@ -41,7 +41,23 @@ class LeagueModel:
         for pid, rs in rounds_by_player.items():
             lst = [r for r in rs if r.get("round") and (upto_round is None or r["round"] < upto_round)]
             self.rounds[pid] = sorted(lst, key=lambda r: r["round"])
-        self.last_round = max((r["round"] for rs in self.rounds.values() for r in rs), default=0)
+        # Qué equipos han jugado cada jornada. Una jornada cuenta como "jugada" cuando la ha jugado
+        # al menos la mitad de los equipos: así un partido adelantado o una jornada a medias
+        # no hacen creer al modelo que los demás jugadores se la perdieron.
+        self.club_rounds = defaultdict(set)
+        for pid, rs in self.rounds.items():
+            club = (players.get(pid) or {}).get("club")
+            if club:
+                for r in rs:
+                    self.club_rounds[club].add(r["round"])
+        n_clubs = len(self.club_rounds) or 1
+        played = defaultdict(int)
+        for rs_ in self.club_rounds.values():
+            for rnd in rs_:
+                played[rnd] += 1
+        self.played_by = dict(played)
+        completas = [rnd for rnd, c in played.items() if c >= max(2, n_clubs / 2)]
+        self.last_round = max(completas, default=max(played, default=0))
         self._league_stats()
 
     # -------------------------------------------------------------- liga
@@ -99,7 +115,11 @@ class LeagueModel:
         rs = self.rounds.get(pid, [])
         # jornadas que su equipo ha jugado (si falta la jornada, no estuvo)
         by_round = {r["round"]: r for r in rs}
-        recent_rounds = list(range(self.last_round, max(0, self.last_round - len(RECENCY)), -1))
+        # las últimas jornadas que jugó SU equipo (si su partido se aplazó, no cuenta como ausencia)
+        club_played = sorted((x for x in self.club_rounds.get(info.get("club"), ()) if x <= self.last_round),
+                             reverse=True)
+        recent_rounds = club_played[:len(RECENCY)] or \
+            list(range(self.last_round, max(0, self.last_round - len(RECENCY)), -1))
         start_w = sub_w = tw = 0.0
         for w, rnd in zip(RECENCY, recent_rounds):
             r = by_round.get(rnd)
@@ -114,9 +134,9 @@ class LeagueModel:
 
         role_st = self.role_st.get(role, 4.0)
         role_sub = self.role_sub.get(role, 1.5)
-        st_pairs = [(r.get("points") or 0, FORM_DECAY ** (self.last_round - r["round"]))
+        st_pairs = [(r.get("points") or 0, FORM_DECAY ** max(0, self.last_round - r["round"]))
                     for r in rs if r.get("st") == "st"]
-        sub_pairs = [(r.get("points") or 0, FORM_DECAY ** (self.last_round - r["round"]))
+        sub_pairs = [(r.get("points") or 0, FORM_DECAY ** max(0, self.last_round - r["round"]))
                      for r in rs if r.get("st") == "bc"]
         n_st = sum(w for _, w in st_pairs)
         n_sub = sum(w for _, w in sub_pairs)
